@@ -7,7 +7,11 @@
   <a href="https://arxiv.org/abs/2602.12996" alt="Paper">
     <img src="https://img.shields.io/badge/arXiv-Paper-B31B1B?logo=arxiv&logoColor=white"/>
   </a>
+  <a href="https://huggingface.co/datasets/MethaneChen222/Know-More-Know-Clearer" alt="Data">
+    <img src="https://img.shields.io/badge/🤗%20HuggingFace-Data-FFD21E"/>
+  </a>
 </p>
+
 
 This repository is the official implementation of [Know More, Know Clearer: A Meta-Cognitive Framework for Knowledge Augmentation in Large Language Models](https://arxiv.org/abs/2602.12996).
 
@@ -90,7 +94,16 @@ All raw data should be converted into a standardized JSON-Lines format. **Each s
 }
 ```
 
-📌 *Our runs used 50k NQ + 30k HotpotQA + 30k 2WikiMQA as the seed set.*
+📌 *The seed set our runs used — 50k NQ + 30k HotpotQA + 30k 2WikiMQA, already in this format — is released, together with the eleven evaluation sets:*
+
+```bash
+huggingface-cli download AI9Stars/Know-More-Know-Clearer-Data \
+    --repo-type dataset --local-dir ../data --include "train/*" "test/*"
+```
+
+📌 *Run from `Know-More/`, that lands the data in `data/` at the repo root — where both halves and `eval/` can reach it, and where `.gitignore` already keeps it out of git. You get `data/train/{train,dev}.jsonl` (109k / 1k) and `data/test/<task>.jsonl`. The 18 GB Wikipedia retrieval corpus is in the same dataset under `corpus/` — omit `--include` to pull it too.*
+
+📌 *The meta-cognitive data CGKE constructs is **not** released: it is specific to whichever backbone's knowledge boundary you probe, so the pipeline below builds it for your model.*
 
 #### (3) Serve the Backbone Model
 
@@ -102,7 +115,7 @@ python -m vllm.entrypoints.openai.api_server \
     --dtype bfloat16 --port 7999 --tensor-parallel-size 1 --trust-remote-code
 ```
 
-Copy `configs/example.yaml`, set `endpoint.model` and `input_path`, and pass that file to every stage below.
+Copy `configs/example.yaml`, set `endpoint.model` and `input_path` (`../data/train/train.jsonl` if you downloaded the seed set above), and pass that file to every stage below.
 
 ### 🕵️ Knowledge Boundary Diagnosis
 
@@ -144,7 +157,7 @@ knowmore retrieve --config configs/my_run.yaml --export queries.jsonl
 knowmore retrieve --config configs/my_run.yaml --results engine_out.json --top-k 5
 ```
 
-📌 *Our runs used [UltraRAG](https://github.com/OpenBMB/UltraRAG) with `Qwen3-Embedding-0.6B` over Wikipedia, retrieving top-5 contexts. Nothing here is UltraRAG-specific — this stage only needs a mapping from query text to passage strings, so any engine works.*
+📌 *Our runs used [UltraRAG](https://github.com/OpenBMB/UltraRAG) with [`Qwen3-Embedding-0.6B`](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) over a 2024 English Wikipedia dump chunked to ~100 words — 30.5M passages, released as `corpus/wiki24_100w.jsonl` in the dataset above. The FAISS index itself is too large to distribute, so you embed the corpus once yourself. Nothing here is UltraRAG-specific: this stage only needs a mapping from query text to passage strings, so any engine works.*
 
 #### (2) Region-Conditioned Synthesis
 
@@ -171,7 +184,7 @@ cd sft          # from Know-More/
 
 MODEL_PATH=/path/to/Qwen2.5-7B-Instruct \
 TRAIN_DATA_PATH=../runs/my_run/6_train.jsonl \
-EVAL_DATA_PATH=/path/to/dev.jsonl \
+EVAL_DATA_PATH=../../data/train/dev.jsonl \
 OUTPUT_ROOT=/path/to/runs \
 bash train_sft.sh
 ```
@@ -198,7 +211,7 @@ python data/data_format.py \
     --output data/train-clean.parquet --split train
 
 python data/data_format.py \
-    --input /path/to/dev.jsonl \
+    --input ../../data/train/dev.jsonl \
     --output data/dev-clean.parquet --split test
 ```
 
@@ -228,9 +241,43 @@ bash train_scripts/train_meta_cognition.sh
 
 ## 🎯 Evaluation
 
-Validation runs inside the training loop (`trainer.test_freq=20`) against `dev-clean.parquet`, scoring with the same accuracy metric used for the reward — so the number you watch during training is the number you report.
+Validation runs inside the training loop (`trainer.test_freq=20`) against `dev-clean.parquet`, so accuracy is visible while GRPO trains. To score a finished checkpoint on held-out test sets, use `eval/`. Both report the same metric. Run the steps below in the `know-clearer` environment — generation goes through vLLM.
 
-📌 *Accuracy is normalized answer containment, defined once in `Know-More/knowmore/metrics.py` and mirrored by `qa_acc_reward.py` on the RL side, so the training signal and the reported score never drift apart.*
+#### (1) Convert the Checkpoint to HuggingFace Format
+
+GRPO writes sharded FSDP checkpoints, which vLLM cannot load directly:
+
+```bash
+# still in Know-Clearer/verl from the step above
+python -m verl.model_merger merge \
+    --backend fsdp \
+    --local_dir /path/to/runs/know-clearer/<experiment>/global_step_N/actor \
+    --target_dir /path/to/merged_checkpoint
+```
+
+📌 *The SFT warm-up saves a LoRA adapter rather than a full model, so evaluating the **Know More** checkpoint on its own means merging it into the backbone first with `peft`'s `merge_and_unload()`.*
+
+#### (2) Run the Evaluation
+
+Point `DATA_DIR` at the `test/` directory downloaded above — its file names already match the default `TASKS`. Any directory holding one `<task>.jsonl` per test set works, as long as each line has a `question` and an `answer`.
+
+```bash
+cd ../../eval                       # from Know-Clearer/verl back to the repo root
+
+MODEL_PATH=/path/to/merged_checkpoint \
+DATA_DIR=../data/test \
+OUTPUT_DIR=/path/to/runs/eval \
+GPUS=0,1,2,3 \
+bash run_eval.sh
+```
+
+📌 *`TASKS` defaults to the eleven QA test sets `NQ hotpotqa 2wikiMQA TriviaQA PopQA SQuAD searchqa web_question MuSiQue BeerQA Bamboogle`, each read from `${DATA_DIR}/<task>.jsonl` and skipped with a warning if absent. Tasks are dispatched round-robin over `GPUS`. `TASKS`, `MAX_TOKENS`, `BATCH_SIZE` and `TOKENIZER_PATH` can all be overridden from the environment.*
+
+📌 *Each task writes `<task>.jsonl` — every question with its generation and 0/1 score — plus a `<task>.summary.json`, and the run ends by printing the accuracy table across tasks. To evaluate a single test set, call `python eval.py --model_path ... --input_file ... --output_dir ...` directly.*
+
+📌 *`MAX_TOKENS` defaults to 32, matching `RESPONSE_LENGTH` in the GRPO launcher. Generation is closed-book and uses the concise prompt `Please provide the user with the answer directly.`, defined at the top of `eval.py`. An `answer` may also be a list of acceptable strings, in which case matching any one of them counts as correct.*
+
+📌 *Accuracy is normalized answer containment, defined once in `Know-More/knowmore/metrics.py`, mirrored by `qa_acc_reward.py` on the RL side, and imported directly by `eval/eval.py` — so the training signal and the reported score never drift apart.*
 
 📌 *Generic verl usage, algorithm coverage, and hardware backends are documented in `Know-Clearer/verl/README_verl_upstream.md`, preserved verbatim from upstream.*
 
@@ -251,11 +298,14 @@ Know-More-Know-Clearer/
 │   ├── configs/example.yaml
 │   ├── sft/                       TRL + LoRA + DeepSpeed warm-up
 │   └── tests/                     no GPU or server needed
-└── Know-Clearer/verl/           CDKC — a verl fork
-    ├── verl/workers/actor/dp_actor.py          ★ the entropy sign flip
-    ├── verl/utils/reward_score/qa_acc_reward.py  accuracy reward
-    ├── data/data_format.py                     JSONL → parquet
-    └── train_scripts/train_meta_cognition.sh   the GRPO launcher
+├── Know-Clearer/verl/           CDKC — a verl fork
+│   ├── verl/workers/actor/dp_actor.py          ★ the entropy sign flip
+│   ├── verl/utils/reward_score/qa_acc_reward.py  accuracy reward
+│   ├── data/data_format.py                     JSONL → parquet
+│   └── train_scripts/train_meta_cognition.sh   the GRPO launcher
+└── eval/                        offline accuracy on held-out test sets
+    ├── eval.py                    one test set: vLLM generation + scoring
+    └── run_eval.sh                every test set, round-robin over GPUs
 ```
 
 📌 *The method itself is small. Everything specific to this paper on the RL side is the sign flip in `dp_actor.py` plus the reward function; the rest of `Know-Clearer/verl/` is upstream verl. On the CGKE side, every prompt lives in `knowmore/prompts.py` and nothing else contains prompt text, so the pipeline can be re-aligned by editing one file.*
@@ -263,6 +313,8 @@ Know-More-Know-Clearer/
 ## 📄 Upstream Code
 
 `Know-Clearer/verl/` is a fork of [volcengine/verl](https://github.com/volcengine/verl), licensed under the Apache License 2.0; its `LICENSE` and `Notice.txt` are preserved unchanged.
+
+The released data is redistributed from publicly available QA benchmarks and from Wikipedia, each under its own license — several are share-alike. The dataset card lists every source; consult the upstream release before redistributing.
 
 ## 📖 Citation
 
