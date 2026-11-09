@@ -97,7 +97,7 @@ All raw data should be converted into a standardized JSON-Lines format. **Each s
 📌 *The seed set our runs used — 50k NQ + 30k HotpotQA + 30k 2WikiMQA, already in this format — is released, together with the eleven evaluation sets:*
 
 ```bash
-huggingface-cli download AI9Stars/Know-More-Know-Clearer-Data \
+huggingface-cli download MethaneChen222/Know-More-Know-Clearer \
     --repo-type dataset --local-dir ../data --include "train/*" "test/*"
 ```
 
